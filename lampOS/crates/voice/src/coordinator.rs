@@ -4992,6 +4992,7 @@ fn commit_admitted_input(
         session: provider_session,
         request: turn.turn(),
         privacy_generation: snapshot.microphone_generation(),
+        continues_cut_off: false,
     });
     let mut current = Reply {
         owner: turn,
@@ -5083,6 +5084,8 @@ fn continue_after_early_end(
         session: provider_session,
         request: turn.turn(),
         privacy_generation: snapshot.microphone_generation(),
+        // The model is told this goes on from the request given up.
+        continues_cut_off: true,
     });
     let mut current = Reply {
         owner: turn,
@@ -6033,6 +6036,7 @@ mod tests {
                 session: 1,
                 request: 1,
                 privacy_generation: 1,
+                continues_cut_off: false,
             })
             .unwrap();
         request.confirm_start(1).unwrap();
@@ -7186,6 +7190,7 @@ mod tests {
             session: reply.as_ref().unwrap().cloud.session,
             request: reply.as_ref().unwrap().owner.turn(),
             privacy_generation: 1,
+            continues_cut_off: false,
         }
     }
 

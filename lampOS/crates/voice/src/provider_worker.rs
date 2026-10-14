@@ -247,6 +247,11 @@ pub enum ProviderInput {
         /// The connection selected at admission, never replaced at dequeue.
         session: u64,
         privacy_generation: u64,
+        /// The request goes on from one whose end was sent early and given
+        /// up when the person spoke again (`--early-end-ms`): the model is
+        /// told so beside it ([`CUT_OFF_NOTE`]). Left off the wire when false.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        continues_cut_off: bool,
     },
     Audio {
         request: u64,
@@ -978,6 +983,21 @@ async fn serve_with_visual<C: Connect>(
                                 ),
                             },
                         }
+                    }
+                }
+                // A request that goes on from one whose end was sent early
+                // and given up: the model is told so, beside what it hears
+                // (`--early-end-ms`; docs/early-end-taken-back.md).
+                if let Some(request) = intake.handoff.take_cut_off() {
+                    match add_note(&provider, &mut noted, request, CUT_OFF_NOTE) {
+                        Ok(()) => eprintln!(
+                            "lamp-voice provider: request {}: the model is told it goes on from the request given up",
+                            request.get()
+                        ),
+                        Err(error) => eprintln!(
+                            "lamp-voice provider: request {}: the model could not be told it goes on from the request given up: {error}",
+                            request.get()
+                        ),
                     }
                 }
                 // The session is told how the room is when that changes,
@@ -2160,6 +2180,9 @@ struct InputHandoff {
     abandoned_through: u64,
     abandoned_sent_through: u64,
     submitted: Option<SubmittedInput>,
+    /// A started request that goes on from one ended early and given up,
+    /// until the model has been told so.
+    cut_off: Option<RequestId>,
     /// The newest request whose sound was ended here, and when: a name
     /// heard after that was not said in it (`crate::attention`).
     ended: Option<(u64, u64)>,
@@ -2197,6 +2220,15 @@ impl InputHandoff {
         // Local revocation is synchronous and independent of provider queue
         // capacity, even when a refused input has already been retired.
         input.discard(RequestId::new(request).expect("validated reminder request"));
+    }
+
+    /// The open request that goes on from one ended early, once: the model
+    /// is to be told so beside what it hears.
+    fn take_cut_off(&mut self) -> Option<RequestId> {
+        let request = self.cut_off.take()?;
+        self.visual_turn()
+            .filter(|turn| turn.request == request)
+            .map(|_| request)
     }
 
     fn visual_turn(&self) -> Option<VisualTurn> {
@@ -2429,7 +2461,11 @@ impl InputHandoff {
                     captured: None,
                 });
             }
-            ProviderInput::Start { session, .. } => {
+            ProviderInput::Start {
+                session,
+                continues_cut_off,
+                ..
+            } => {
                 if self.submitted.is_some() {
                     return Err(io::Error::other("provider input already started").into());
                 }
@@ -2443,6 +2479,7 @@ impl InputHandoff {
                     open: true,
                     captured: None,
                 });
+                self.cut_off = continues_cut_off.then_some(request);
             }
             ProviderInput::Audio {
                 sequence,
@@ -2610,6 +2647,13 @@ trait InputSink {
         false
     }
 }
+
+/// What the model is told beside a request that goes on from one whose end
+/// was sent early and given up when the person spoke again
+/// (`--early-end-ms`; docs/early-end-taken-back.md). The same words as
+/// `REST_NOTE` in `lamp-gemini`'s `early_end_probe`, which tried them on
+/// the service.
+pub(crate) const CUT_OFF_NOTE: &str = "The person paused and then went on: the request just before this one was cut off by that pause, and this is the rest of it. Answer all of it as one request.";
 
 /// Give `request` a note beside what is being said, keeping what it was
 /// given already: a request sends only its newest note, so the name and
@@ -2966,6 +3010,7 @@ mod tests {
             session: 1,
             request,
             privacy_generation: generation(handoff),
+            continues_cut_off: false,
         }
     }
 
@@ -2979,7 +3024,8 @@ mod tests {
             ProviderInput::Start {
                 request: 1,
                 session: 7,
-                privacy_generation: 2
+                privacy_generation: 2,
+                continues_cut_off: false,
             }
         ));
         for field in ["request", "session", "privacy_generation"] {
@@ -2990,6 +3036,55 @@ mod tests {
         let mut unknown = command;
         unknown["current_session"] = serde_json::json!(8);
         assert!(serde_json::from_value::<ProviderInput>(unknown).is_err());
+    }
+
+    /// A request that goes on from one ended early says so on the wire;
+    /// every other Start is written exactly as it was before the flag, and
+    /// a Start written without it reads as not going on from anything.
+    #[test]
+    fn a_start_is_written_as_before_unless_it_goes_on_from_one_cut_off() {
+        let plain = ProviderInput::Start {
+            request: 1,
+            session: 7,
+            privacy_generation: 2,
+            continues_cut_off: false,
+        };
+        assert_eq!(
+            serde_json::to_string(&plain).unwrap(),
+            r#"{"kind":"start","request":1,"session":7,"privacy_generation":2}"#
+        );
+        let cut_off = ProviderInput::Start {
+            request: 2,
+            session: 7,
+            privacy_generation: 2,
+            continues_cut_off: true,
+        };
+        let written = serde_json::to_value(&cut_off).unwrap();
+        assert_eq!(written["continues_cut_off"], true);
+        assert!(matches!(
+            serde_json::from_value::<ProviderInput>(written).unwrap(),
+            ProviderInput::Start {
+                continues_cut_off: true,
+                ..
+            }
+        ));
+        let old =
+            serde_json::json!({"kind":"start","request":1,"session":7,"privacy_generation":2});
+        assert!(matches!(
+            serde_json::from_value::<ProviderInput>(old).unwrap(),
+            ProviderInput::Start {
+                continues_cut_off: false,
+                ..
+            }
+        ));
+    }
+
+    /// The note is the one `early_end_probe` tried on the service, word for
+    /// word (docs/early-end-taken-back.md).
+    #[test]
+    fn the_cut_off_note_is_the_one_tried_on_the_service() {
+        let probe = include_str!("../../gemini/examples/early_end_probe/trials.rs");
+        assert!(probe.contains(&format!("pub const REST_NOTE: &str = \"{CUT_OFF_NOTE}\";")));
     }
 
     /// A block's capture time is carried over to the transport's clock by
@@ -3159,6 +3254,7 @@ mod tests {
                         request,
                         session: 0,
                         privacy_generation: generation(&handoff),
+                        continues_cut_off: false,
                     },
                     NOW,
                     &sink
@@ -3273,6 +3369,7 @@ mod tests {
                                 session: 1,
                                 request: turn.turn(),
                                 privacy_generation: state.microphone_generation(),
+                                continues_cut_off: false,
                             })?;
                         }
                         Ok(control)
@@ -3329,6 +3426,7 @@ mod tests {
                     session: 1,
                     request: 1,
                     privacy_generation: state.microphone_generation(),
+                    continues_cut_off: false,
                 })
                 .unwrap();
             assert_eq!(rig.tick(NOW).unwrap(), ControlDrain::Empty);
@@ -3398,6 +3496,7 @@ mod tests {
                                     session: 1,
                                     request: new.turn(),
                                     privacy_generation: state.microphone_generation(),
+                                    continues_cut_off: false,
                                 },
                                 ProviderInput::Audio {
                                     request: new.turn(),
@@ -3536,6 +3635,7 @@ mod tests {
                     session: 1,
                     request: 2,
                     privacy_generation: privacy,
+                    continues_cut_off: false,
                 })
                 .unwrap();
             rig.parent
@@ -3635,6 +3735,7 @@ mod tests {
                 session: 1,
                 request: 2,
                 privacy_generation: generation(&rig.intake.handoff),
+                continues_cut_off: false,
             })
             .unwrap();
         let error = rig.tick(NOW).unwrap_err();
@@ -3756,6 +3857,7 @@ mod tests {
                 request: next.turn(),
                 session: 2,
                 privacy_generation,
+                continues_cut_off: false,
             },
             ProviderInput::Audio {
                 request: next.turn(),
@@ -4833,6 +4935,7 @@ mod tests {
                     session: dial.session.get(),
                     request,
                     privacy_generation,
+                    continues_cut_off: false,
                 })
                 .unwrap();
             self.parent
@@ -5831,6 +5934,7 @@ mod tests {
             request,
             session: selected.session,
             privacy_generation: generation(&handoff),
+            continues_cut_off: false,
         };
 
         first.service.send(resumable()).await;
@@ -5907,6 +6011,7 @@ mod tests {
                     request: fresh,
                     session: replacement.session,
                     privacy_generation: generation(&handoff),
+                    continues_cut_off: false,
                 },
                 NOW,
                 &provider,
@@ -6379,6 +6484,7 @@ mod tests {
                 session: 1,
                 request: newer.turn(),
                 privacy_generation,
+                continues_cut_off: false,
             })
             .unwrap();
         assert!(
@@ -6706,6 +6812,7 @@ mod tests {
                     request: next,
                     session: replacement.session.get(),
                     privacy_generation: generation(&handoff),
+                    continues_cut_off: false,
                 },
                 NOW,
                 &provider,
@@ -6776,6 +6883,7 @@ mod tests {
                 session: 1,
                 request: next.turn(),
                 privacy_generation,
+                continues_cut_off: false,
             })
             .unwrap();
         rig.parent
@@ -6973,6 +7081,7 @@ mod tests {
                 session: 1,
                 request: owner.turn(),
                 privacy_generation: rig.snapshot.microphone_generation(),
+                continues_cut_off: false,
             })
             .unwrap();
         let message = rig.exit().await.0.unwrap_err().to_string();
@@ -7486,6 +7595,7 @@ mod tests {
                 session: 1,
                 request: new,
                 privacy_generation,
+                continues_cut_off: false,
             })
             .unwrap();
         rig.parent
@@ -7828,6 +7938,7 @@ mod tests {
                 session: 1,
                 request,
                 privacy_generation,
+                continues_cut_off: false,
             })
             .unwrap();
         assert!(matches!(
@@ -7997,6 +8108,7 @@ mod tests {
                         session: dial.session.get(),
                         request,
                         privacy_generation: self.snapshot.microphone_generation(),
+                        continues_cut_off: false,
                     })
                     .unwrap();
                 loop {

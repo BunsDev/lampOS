@@ -34,7 +34,7 @@ use std::{
 /// so parallel test threads cannot starve it.
 static ONE_SESSION: Mutex<()> = Mutex::new(());
 
-fn one_session() -> std::sync::MutexGuard<'static, ()> {
+pub(super) fn one_session() -> std::sync::MutexGuard<'static, ()> {
     ONE_SESSION
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -1154,6 +1154,7 @@ fn run_in(script: Script, trace: &mut SessionState) -> Run {
         OptionalCamera::new(worker, source)
     });
     let mut rig = Rig {
+        second: None,
         microphone: crate::options::Microphone::Mic2,
         end_silence_blocks: None,
         early_end_blocks: None,

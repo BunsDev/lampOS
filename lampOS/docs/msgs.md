@@ -51,7 +51,7 @@ contracts. `declaration_of()` recognizes all three catalogues.
 | `Health` | `lamp/health` | latest | 5 s, means nothing after 15 s | How the whole lamp is: the worst level, one sentence, every part that has reported with its level, message and age, worst first, and the parts that are expected and never reported |
 | `BoardState` | `board/state` | latest | 5 s, means nothing after 15 s | The computer's numbers: each temperature by sensor (°C), load per processor, memory in use and disk free as fractions, uptime, and the Wi-Fi signal and whether the clock is set if they could be asked |
 | `NameHeard` | `name/heard` | event | none | The lamp's name was heard in what its microphone hears: how sure the listener was, from 0 to 1, and how many milliseconds before this was sent the name began. A sign, never proof ([name.md](name.md)) |
-| `Decision` | `policy/decisions` | event | none | What the policy decided ([policy.md](policy.md)): what it was about, the choice, its probability, the decision model's answer to each question by the question's name, who decided, how long the asking took, whether anything acts on it, the request's number if known, and for a `progress` decision the work it was about (`task`, `<store>:<task>:<change>`, added 2026-10-15 as an optional field). Not what was heard |
+| `Decision` | `policy/decisions` | event | none | What the policy decided ([policy.md](policy.md)): what it was about, the choice, its probability, the decision model's answer to each question by the question's name, who decided, how long the asking took, whether anything acts on it, the request's number if known, for a `progress` decision the work it was about (`task`, `<store>:<task>:<change>`), and for a `hello` decision the arrival (`arrival`), both added 2026-10-15 as optional fields. Not what was heard |
 
 The kind and the period are the table of first topics in [bus.md](bus.md)
 read as declarations. A stream is `event` and a latched topic `latest`. "How
@@ -275,6 +275,21 @@ sign also seen, and no `changed` without a change counted. `AgentState`
 and `Sign` are enumerations: a value this version does not know refuses
 the message. A state Harness adds later is written `unknown` by its
 publisher, and a new sign is a new `VERSION`.
+
+## The arrival contract
+
+Added by the second builder on 2026-10-15 (#752), in `src/arrival.rs`;
+`arrival_topics()` and `declaration_of()` find its topic, and
+`first_topics()` is unchanged.
+
+| Type | Topic | Kind | Period / lifespan | Meaning |
+|---|---|---|---|---|
+| `VoiceArrival` | `voice/arrival` | event | none / none | A hello is due and the voice holds it for the policy ([speaking-first.md](speaking-first.md#asking-the-policy-752)): the arrival's number, minutes away, seconds there, seconds of quiet, minutes since the last hello if any. No picture, no face, no identity |
+
+Published by the voice only with `LAMP_HELLO_ASKS_POLICY=on`. `check()`
+asks only for a positive number. `Decision` has the optional `arrival` the
+policy's `hello` decision names it by; it is left out of every other
+decision, so their bytes are as they were (a test).
 
 ## The ears' contracts
 
